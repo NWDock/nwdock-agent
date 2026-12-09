@@ -1287,6 +1287,316 @@ rules:
 	}
 }
 
+// nw36UDPResponder 从独立 socket 回包，使用例能区分 Full-Cone 的真实源地址与建流目标。
+type nw36UDPResponder struct {
+	destination     *net.UDPConn
+	source          *net.UDPConn
+	destinationAddr netip.AddrPort
+	sourceAddr      netip.AddrPort
+}
+
+func newNw36UDPResponder(t *testing.T) *nw36UDPResponder {
+	t.Helper()
+	listen := func() *net.UDPConn {
+		t.Helper()
+		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		return conn
+	}
+	destination, source := listen(), listen()
+	target := &nw36UDPResponder{
+		destination:     destination,
+		source:          source,
+		destinationAddr: destination.LocalAddr().(*net.UDPAddr).AddrPort(),
+		sourceAddr:      source.LocalAddr().(*net.UDPAddr).AddrPort(),
+	}
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, client, err := destination.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = source.WriteTo(buf[:n], client)
+		}
+	}()
+	return target
+}
+
+// Nowhere 3.6.1（clash-meta-nw v3.6.1）：socket 模式验证 TCP 流与单关联多目标
+// Full-Cone UDP、真实回包源地址和双向计数；target 模式验证显式 full/chacha 的
+// Nowhere 3.5.0 兼容 TCP/UDP 转发。UDP 模式错配两个方向均不得通，probe 则经
+// adapter.ParseProxy 解析 grade/cipher/udp-mode 并完成真实 URL 探测。
+func TestEmbeddedNowhereNw36UDPMode(t *testing.T) {
+	resetTraffic()
+	t.Cleanup(resetTraffic)
+	t.Setenv("NOW_FLOW_SETUP_TIMEOUT", "1s")
+
+	origGuard := probeURLGuardEnabled
+	origTLS := probeHTTPClientTLS
+	probeURLGuardEnabled = false
+	t.Cleanup(func() {
+		probeURLGuardEnabled = origGuard
+		probeHTTPClientTLS = origTLS
+	})
+
+	dir := t.TempDir()
+	rt := newEmbeddedRuntime()
+	sink, sinkPort := listenSink(t)
+	targets := []*nw36UDPResponder{newNw36UDPResponder(t), newNw36UDPResponder(t), newNw36UDPResponder(t)}
+
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(ts.Close)
+	pool := x509.NewCertPool()
+	pool.AddCert(ts.Certificate())
+	probeHTTPClientTLS = &tls.Config{RootCAs: pool}
+
+	socketTCPPort := freePort(t)
+	targetUDPPort := freeLoopbackDualPort(t)
+	cfg := fmt.Sprintf(`log-level: silent
+find-process-mode: "off"
+listeners:
+  - name: nw36-socket-tcp
+    type: nowhere
+    listen: 127.0.0.1
+    port: %d
+    password: %s
+    alpn: [nw3]
+    net: tcp
+    morph: true
+    grade: full
+    cipher: chacha
+    udp-mode: socket
+  - name: nw36-target-udp
+    type: nowhere
+    listen: 127.0.0.1
+    port: %d
+    password: %s
+    alpn: [nw3]
+    net: udp
+    morph: true
+    grade: full
+    cipher: chacha
+    udp-mode: target
+rules:
+  - MATCH,DIRECT
+`, socketTCPPort, trafficTestPassword, targetUDPPort, trafficTestPassword)
+	cfgPath := filepath.Join(dir, "config-nw36.yaml")
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Test(context.Background(), cfgPath, dir); err != nil {
+		t.Fatalf("Test nw3.6.1 config: %v", err)
+	}
+	parsed, err := parseMihomoFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"nw36-socket-tcp": "socket", "nw36-target-udp": "target"} {
+		option, ok := parsed.Listeners[name].Config().(*inbound.NowhereOption)
+		if !ok || option.UDPMode != want {
+			_ = parsed.Close()
+			t.Fatalf("listener %s udp-mode = %+v, want %s", name, parsed.Listeners[name].Config(), want)
+		}
+	}
+	_ = parsed.Close()
+	if err := rt.Start(context.Background(), cfgPath, dir); err != nil {
+		t.Fatalf("Start nw3.6.1 config: %v", err)
+	}
+	t.Cleanup(rt.Stop)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	morphOn := true
+	newClient := func(name, netName string, port int, udpMode string) *outbound.Nowhere {
+		t.Helper()
+		client, err := outbound.NewNowhere(outbound.NowhereOption{
+			Name: name, Server: "127.0.0.1", Port: port,
+			Password: trafficTestPassword, SkipCertVerify: true, UDP: true,
+			ALPN: []string{"nw3"}, Net: netName, Morph: &morphOn,
+			Grade: "full", Cipher: "chacha", UDPMode: udpMode,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = client.Close() })
+		return client
+	}
+	waitCounter := func(name string, want int64, atLeast bool) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			got := counterValue(name)
+			if got == want || (atLeast && got >= want) {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("%s = %d, want %v %d; counters %v", name, counterValue(name), map[bool]string{true: ">=", false: "="}[atLeast], want, traffic.counters())
+	}
+
+	const total int64 = 256 << 10
+	socketClient := newClient("nw36-socket", "tcp", socketTCPPort, "socket")
+
+	// 1) socket + TCP 载体：TCP 流精确计数。
+	conn, err := socketClient.DialContext(ctx, &C.Metadata{Host: "127.0.0.1", DstPort: uint16(sinkPort)})
+	if err != nil {
+		t.Fatalf("socket TCP dial: %v", err)
+	}
+	writeUntilStop(t, conn, total)
+	_ = conn.Close()
+	waitSink(t, sink, total)
+	waitCounter("inbound>>>nw36-socket-tcp>>>traffic>>>uplink", total, false)
+
+	// 2) socket + TCP 载体：同一个 PacketConn 在读取回包前向三个目标发送，
+	// 验证每个报文自带目的地、Full-Cone 多目标以及实际回包源地址。
+	pc, err := socketClient.ListenPacketContext(ctx, &C.Metadata{
+		NetWork: C.UDP, Host: "127.0.0.1",
+		DstIP: targets[0].destinationAddr.Addr(), DstPort: targets[0].destinationAddr.Port(),
+	})
+	if err != nil {
+		t.Fatalf("socket UDP open: %v", err)
+	}
+	_ = pc.SetDeadline(time.Now().Add(5 * time.Second))
+	payloads := []string{"nw36-socket-target-0", "nw36-socket-target-1", "nw36-socket-target-2"}
+	for i, target := range targets {
+		payload := []byte(payloads[i])
+		if n, err := pc.WriteTo(payload, net.UDPAddrFromAddrPort(target.destinationAddr)); err != nil || n != len(payload) {
+			_ = pc.Close()
+			t.Fatalf("socket UDP target %d write = (%d, %v)", i, n, err)
+		}
+	}
+	seen := make(map[string]bool)
+	buf := make([]byte, 4096)
+	for range targets {
+		n, addr, err := pc.ReadFrom(buf)
+		if err != nil {
+			_ = pc.Close()
+			t.Fatalf("socket UDP read: %v", err)
+		}
+		udpAddr, ok := addr.(*net.UDPAddr)
+		if !ok {
+			_ = pc.Close()
+			t.Fatalf("socket UDP source type = %T, want *net.UDPAddr", addr)
+		}
+		index := -1
+		for i, payload := range payloads {
+			if string(buf[:n]) == payload {
+				index = i
+				break
+			}
+		}
+		if index < 0 || seen[payloads[index]] {
+			_ = pc.Close()
+			t.Fatalf("socket UDP unexpected or duplicate reply %q from %s", buf[:n], udpAddr)
+		}
+		seen[payloads[index]] = true
+		if got, want := udpAddr.AddrPort(), targets[index].sourceAddr; got != want {
+			_ = pc.Close()
+			t.Fatalf("socket UDP reply %q source = %s, want %s", buf[:n], got, want)
+		}
+	}
+	_ = pc.Close()
+	var udpBytes int64
+	for _, payload := range payloads {
+		udpBytes += int64(len(payload))
+	}
+	waitCounter("inbound>>>nw36-socket-tcp>>>traffic>>>uplink", total+udpBytes, false)
+	waitCounter("inbound>>>nw36-socket-tcp>>>traffic>>>downlink", udpBytes, true)
+
+	// 3) target + QUIC 载体：显式 full/chacha 的 TCP 流保持 Nowhere 3.5.0 兼容。
+	targetClient := newClient("nw36-target", "udp", targetUDPPort, "target")
+	targetConn, err := targetClient.DialContext(ctx, &C.Metadata{Host: "127.0.0.1", DstPort: uint16(sinkPort)})
+	if err != nil {
+		t.Fatalf("target TCP-over-QUIC dial: %v", err)
+	}
+	writeUntilStop(t, targetConn, total)
+	_ = targetConn.Close()
+	waitSink(t, sink, total*2)
+	waitCounter("inbound>>>nw36-target-udp>>>traffic>>>uplink", total, false)
+
+	// 4) target + QUIC 载体：UDP 关联固定到建流目标；WriteTo 的其他地址被忽略，
+	// ReadFrom 报告建流目标，保持 Nowhere 3.5.0 connected association 语义。
+	targetPC, err := targetClient.ListenPacketContext(ctx, &C.Metadata{
+		NetWork: C.UDP, Host: "127.0.0.1",
+		DstIP: targets[0].destinationAddr.Addr(), DstPort: targets[0].destinationAddr.Port(),
+	})
+	if err != nil {
+		t.Fatalf("target UDP open: %v", err)
+	}
+	_ = targetPC.SetDeadline(time.Now().Add(5 * time.Second))
+	targetPayload := []byte("nw36-target-single-destination")
+	if n, err := targetPC.WriteTo(targetPayload, net.UDPAddrFromAddrPort(targets[1].destinationAddr)); err != nil || n != len(targetPayload) {
+		_ = targetPC.Close()
+		t.Fatalf("target UDP write = (%d, %v)", n, err)
+	}
+	n, addr, err := targetPC.ReadFrom(buf)
+	_ = targetPC.Close()
+	if err != nil || string(buf[:n]) != string(targetPayload) {
+		t.Fatalf("target UDP echo = %q, err=%v", buf[:n], err)
+	}
+	if got, want := addr.(*net.UDPAddr).AddrPort(), targets[0].destinationAddr; got != want {
+		t.Fatalf("target UDP source = %s, want bound destination %s", got, want)
+	}
+	waitCounter("inbound>>>nw36-target-udp>>>traffic>>>uplink", total+int64(len(targetPayload)), false)
+	waitCounter("inbound>>>nw36-target-udp>>>traffic>>>downlink", int64(len(targetPayload)), true)
+
+	// 5) socket/target 两个方向的错配都必须建流或收包失败。
+	for _, tc := range []struct {
+		name    string
+		netName string
+		port    int
+		mode    string
+	}{
+		{"socket-client-to-target-server", "udp", targetUDPPort, "socket"},
+		{"target-client-to-socket-server", "tcp", socketTCPPort, "target"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 使用全新客户端，避免前文已成功建立的 UDP 关联影响错配断言。
+			mismatchClient := newClient("nw36-mismatch-"+tc.mode, tc.netName, tc.port, tc.mode)
+			mismatchCtx, mismatchCancel := context.WithTimeout(ctx, 2*time.Second)
+			defer mismatchCancel()
+			mismatchPC, err := mismatchClient.ListenPacketContext(mismatchCtx, &C.Metadata{
+				NetWork: C.UDP, Host: "127.0.0.1",
+				DstIP: targets[0].destinationAddr.Addr(), DstPort: targets[0].destinationAddr.Port(),
+			})
+			if err != nil {
+				return
+			}
+			defer func() { _ = mismatchPC.Close() }()
+			_ = mismatchPC.SetDeadline(time.Now().Add(time.Second))
+			payload := []byte("nw36-mode-mismatch")
+			if _, err := mismatchPC.WriteTo(payload, net.UDPAddrFromAddrPort(targets[0].destinationAddr)); err != nil {
+				return
+			}
+			if n, addr, err := mismatchPC.ReadFrom(buf); err == nil {
+				t.Fatalf("mismatched UDP received %d bytes from %v: %q", n, addr, buf[:n])
+			}
+		})
+	}
+
+	// 6) probe.go 经 adapter.ParseProxy 解析显式 grade/cipher/udp-mode，真实 URL 探测成功。
+	probeRes := executeProbe(ctx, probeRequest{
+		ID: "nw36-target-probe", Host: "127.0.0.1", Port: targetUDPPort, AllowPrivate: true,
+		Proxy: map[string]any{
+			"name": "probe-nw36-target", "type": "nowhere", "server": "127.0.0.1",
+			"port": targetUDPPort, "password": trafficTestPassword,
+			"alpn": []string{"nw3"}, "net": "udp", "morph": true,
+			"grade": "full", "cipher": "chacha", "udp-mode": "target",
+			"skip-cert-verify": true,
+		},
+		LatencyURL: ts.URL + "/generate_204",
+	})
+	if probeRes.URLTest == nil || probeRes.URLTest.Status != "ok" || probeRes.URLTest.HTTPStatus != 204 {
+		t.Fatalf("expected nw3.6.1 grade:full+cipher:chacha+udp-mode:target probe ok 204, got %+v", probeRes.URLTest)
+	}
+}
+
 // 验证 embeddedRuntime.Stop() 会一并释放 mihomo 全局 proxies/rules 与 geodata singleflight 缓存，
 // 避免切到 xray/sing-box 或整机停服后常驻几十 MiB 旧索引与出站对象。
 func TestEmbeddedStopReleasesTunnelAndGeoCache(t *testing.T) {

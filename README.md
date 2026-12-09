@@ -24,17 +24,19 @@ cp .env.agent.example .env.agent
 
 本目录 `.env.agent` 走环境变量。进程先读本目录的 `.env.agent`，没有再读上一级。服务和 Docker 安装不读这个文件，只读 `agent.conf`。`AGENT_RUNTIME` 只能是 `service` 或 `docker`。
 
+内嵌核为 clash-meta-nw `v3.6.1`（Nowhere 3.6.1），xray 与 sing-box 为 `v3.5.0`，版本以 [`deploy/cores.versions`](./deploy/cores.versions) 为准。Nowhere 3.6.1 内嵌核默认 `grade: core`、`cipher: aes`、`udp-mode: socket`（单关联 Full-Cone UDP）；连接 Nowhere 3.5.0 服务端须显式使用 `grade: full`、`cipher: chacha`、`udp-mode: target`。
+
 - `AGENT_PANEL_ENDPOINTS`：面板地址，如 `https://panel.example` 或 `http://127.0.0.1:8088`。不用写路径，进程会补成 `/api/agent/channel`。多个地址用逗号分隔。
 - `AGENT_PANEL_KEYPIN`：面板 stdout 里 `panel identity` 的指纹。
 - `AGENT_ENROLL_TOKEN`：只在身份还没绑定的时候需要。登记完成后从环境文件删掉。
 - `AGENT_MEMORY_LIMIT`：本进程软内存上限，缺省 `768MiB`。`off` 关闭。xray 与 sing-box 是外部进程，不受这项管。
-- `NOW_TRANSPORT_MEMORY_PROFILE`：Nowhere 3.5 QUIC 窗口档位（`memory` / `balanced` / `throughput`）。留空时按 `AGENT_MEMORY_LIMIT` 自动选择：`≤512MiB` 选 `memory`（Conn 16 MiB / Send 8 MiB），`≤1GiB`（含默认 `768MiB`）选 `balanced`（Conn/Send 16 MiB，上游默认是 `throughput` 32 MiB），`>1GiB` 或 `off` 选 `throughput`。高带宽高延迟（大 BDP）节点如需 32 MiB 窗口可显式设为 `throughput` 或调高/关闭 `AGENT_MEMORY_LIMIT`。其余 Nowhere 3.5 官方 `NOW_*` 调优项同样支持经 `agent.conf` / 环境变量透传并在启动期校验；未知 `NOW_*` 键直接拒启（fail-closed）；`NOW_MORPH_TCP_PRELUDE=fade` 仅适用于 nw3，存量 nw2 节点仅接受 `low7`/`full8` 或留空走各栈默认。
+- `NOW_TRANSPORT_MEMORY_PROFILE`：Nowhere 3.6.1 QUIC 窗口档位（`memory` / `balanced` / `throughput`）。留空时按 `AGENT_MEMORY_LIMIT` 自动选择：`≤512MiB` 选 `memory`（Conn 16 MiB / Send 8 MiB），`≤1GiB`（含默认 `768MiB`）选 `balanced`（Conn/Send 16 MiB，上游默认是 `throughput` 32 MiB），`>1GiB` 或 `off` 选 `throughput`。高带宽高延迟（大 BDP）节点如需 32 MiB 窗口可显式设为 `throughput` 或调高/关闭 `AGENT_MEMORY_LIMIT`。其余 Nowhere 3.6.1 官方 `NOW_*` 调优项同样支持经 `agent.conf` / 环境变量透传并在启动期校验；未知 `NOW_*` 键直接拒启（fail-closed）；`NOW_MORPH_TCP_PRELUDE=fade` 仅适用于 nw3，存量 nw2 节点仅接受 `low7`/`full8` 或留空走各栈默认。
 
 身份私钥在数据目录的 `agent-identity.key`（`0600`）。删掉它等于取消登记，下次要新的安装令牌。
 
 ## 本地开发
 
-在本目录执行。默认数据面是编进进程的 clash-meta-nw（`third_party/clash-meta-nw`，与 [`deploy/cores.versions`](./deploy/cores.versions) 的 `MIHOMO_TAG` 同一 tag，已对齐 Nowhere 3.5，支持 `nw3` Morph `grade: full|core`、`cipher: chacha|aes` 与 `NOW_*` 运行时调优）。构建和测试都要 `GOWORK=off`。选 xray 或 sing-box 时，本机还要有对应的可执行文件。`AGENT_MIHOMO_BIN` 会被忽略。
+在本目录执行。默认数据面是编进进程的 clash-meta-nw（`third_party/clash-meta-nw`，与 [`deploy/cores.versions`](./deploy/cores.versions) 的 `MIHOMO_TAG` 同一 tag，已对齐 Nowhere 3.6.1，支持 `nw3` Morph `grade: full|core`、`cipher: chacha|aes`、`udp-mode: socket|target` 与 `NOW_*` 运行时调优）。构建和测试都要 `GOWORK=off`。选 xray 或 sing-box 时，本机还要有对应的可执行文件。`AGENT_MIHOMO_BIN` 会被忽略。
 
 ```bash
 GOWORK=off go run ./cmd/agent
