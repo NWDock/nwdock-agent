@@ -59,6 +59,8 @@ const (
 	msgProbeCancel   = "probe_cancel"
 	msgProbeArm      = "probe_arm"
 	msgProbeArmResp  = "probe_arm_resp"
+	msgIPProbeReq    = "ip_probe_req"
+	msgIPProbeResp   = "ip_probe_resp"
 	msgPeerServeReq  = "peer_serve_req"
 	msgPeerServeResp = "peer_serve_resp"
 	msgPeerStop      = "peer_stop"
@@ -72,10 +74,11 @@ const (
 	featureForwardV1   = "forward-v1"
 	featureProbeV1     = "probe-v1"
 	featurePeerProbeV1 = "peer-probe-v1"
+	featureIPReportV1  = "ip-report-v1"
 )
 
 // channelFeatures 是 agent 能力声明，字段追加只增不删。
-var channelFeatures = []string{featureForwardV1, featureProbeV1, featurePeerProbeV1}
+var channelFeatures = []string{featureForwardV1, featureProbeV1, featurePeerProbeV1, featureIPReportV1}
 
 // message 是握手后每个 binary 帧的明文：紧凑 JSON {"t":"<type>","d":<任意 JSON>}。
 type message struct {
@@ -104,8 +107,9 @@ type inboxFrame struct {
 
 // session 是一条已握手的加密通道。写由 writeMu 串行化，读由 serve 内的单一 reader goroutine 驱动。
 type session struct {
-	cfg  Config
-	conn *websocket.Conn
+	cfg     Config
+	conn    *websocket.Conn
+	ipProbe *ipProbeController
 
 	gcmC2S cipher.AEAD
 	gcmS2C cipher.AEAD
@@ -277,7 +281,7 @@ func (s *session) sendHeartbeat(ctx context.Context) error {
 		startedAtText = startedAt.UTC().Format(time.RFC3339)
 	}
 	states, relayTotal, relayTruncated := relayHeartbeatStates()
-	body, err := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"runtime":         s.cfg.Runtime,
 		"version":         Version,
 		"core":            string(core),
@@ -290,7 +294,18 @@ func (s *session) sendHeartbeat(ctx context.Context) error {
 		"relay":           states,
 		"relay_total":     relayTotal,
 		"relay_truncated": relayTruncated,
-	})
+	}
+	if s.ipProbe != nil {
+		if v4, v6 := s.ipProbe.heartbeat(); v4 != "" || v6 != "" {
+			if v4 != "" {
+				payload["public_ipv4"] = v4
+			}
+			if v6 != "" {
+				payload["public_ipv6"] = v6
+			}
+		}
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
@@ -314,10 +329,18 @@ func (s *session) closeConn() {
 // 15s 心跳 + 保活 ping，60s stats，转发条目撤销/退休时尽快补报尾量。
 // 收到 desired 即应用。返回即连接断开，由 Run 走退避重连。
 func (s *session) serve(ctx context.Context) error {
+	if s.ipProbe == nil {
+		s.ipProbe = newIPProbeController(ipProbeSources{})
+	}
+	// serve 返回前必须收束自己启动的读写/desired goroutine；否则 desired worker
+	// 可能在测试已切换全局日志级别后继续 logf，也会让连接关闭后的错误迟到。
+	var workers sync.WaitGroup
+	defer workers.Wait()
 	stop := context.AfterFunc(ctx, s.closeConn)
 	defer stop()
 	defer s.closeConn()
 	defer s.dropStatsAcks()
+	defer s.ipProbe.stop()
 
 	// 读协程必须先于首次用量上报起来：上报要等面板 stats_ack 确认，
 	// 而 ack 只能由读协程收到，否则开局就白等一个超时。
@@ -326,7 +349,9 @@ func (s *session) serve(ctx context.Context) error {
 	inbox := make(chan inboxFrame, 32)
 	readerCtx, cancelReader := context.WithCancel(ctx)
 	defer cancelReader()
+	workers.Add(1)
 	go func() {
+		defer workers.Done()
 		for {
 			msg, err := s.readMessage(readerCtx)
 			// stats_ack 在读协程里直接收束：上报回路可能正卡在等这一批确认，
@@ -372,7 +397,9 @@ func (s *session) serve(ctx context.Context) error {
 	desiredWake := make(chan struct{}, 1)
 	workerCtx, cancelWorker := context.WithCancel(ctx)
 	defer cancelWorker()
+	workers.Add(1)
 	go func() {
+		defer workers.Done()
 		for {
 			select {
 			case <-workerCtx.Done():
@@ -413,6 +440,10 @@ func (s *session) serve(ctx context.Context) error {
 			lastStats = time.Now()
 			if err := reportStats(ctx, s); err != nil {
 				logf(levelWarning, "%s", err.Error())
+			}
+		case <-s.ipProbe.wakeChannel():
+			if err := s.sendHeartbeat(ctx); err != nil {
+				return err
 			}
 		case <-heartbeat.C:
 			if err := s.sendHeartbeat(ctx); err != nil {
@@ -464,6 +495,8 @@ func (s *session) serve(ctx context.Context) error {
 				s.handleProbeCancel(frame.msg.D)
 			case msgProbeArm:
 				s.handleProbeArm(ctx, frame.msg.D)
+			case msgIPProbeReq:
+				go s.handleIPProbeReq(ctx, frame.msg.D)
 			case msgPeerServeReq:
 				go s.handlePeerServeReq(ctx, frame.msg.D)
 			case msgPeerStop:
@@ -591,6 +624,7 @@ func dialChannel(ctx context.Context, cfg Config, id *identity, withToken bool) 
 		return nil, err
 	}
 	s := &session{cfg: cfg, conn: conn, gcmC2S: gcmC2S, gcmS2C: gcmS2C}
+	s.ipProbe = newIPProbeController(ipProbeSources{v4: cfg.IPProbeV4URLs, v6: cfg.IPProbeV6URLs})
 	conn.SetReadLimit(channelReadLimit)
 	token := ""
 	if withToken {

@@ -51,6 +51,7 @@ type desiredBody struct {
 	Relays     []relaySpec      `json:"relays"`
 	Forwards   []forwardDesired `json:"forwards"`
 	LogLevel   string           `json:"log_level"`
+	IPProbe    *ipProbeDesired  `json:"ip_probe"`
 }
 
 // forwardDesired 是 desired.forwards 的单项：面板管理的独立转发，id 全局唯一，
@@ -289,6 +290,13 @@ func (s *session) applyDesired(ctx context.Context, raw json.RawMessage) error {
 	api := coreAPIAddr()
 	var body desiredBody
 	if err := json.Unmarshal(raw, &body); err != nil {
+		// 无法确认最新策略时 fail-closed，先停止旧轮询再返回解析错误。
+		_ = s.applyIPProbeDesired(nil)
+		return err
+	}
+	// DDNS 探测独立于核心配置：即使世代未变、核心应用失败或旧面板缺段，
+	// 也必须先按最新 desired 启停（缺段即 off，保证零后台外联）。
+	if err := s.applyIPProbeDesired(body.IPProbe); err != nil {
 		return err
 	}
 	if body.LogLevel != "" {

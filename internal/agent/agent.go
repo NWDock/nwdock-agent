@@ -38,6 +38,9 @@ type Config struct {
 	NowhereEnv map[string]string
 	// NowhereMemoryProfile 是生效的 Nowhere 3.6.1 QUIC 内存档位（显式优先，否则按 MemoryLimit 推导）。
 	NowhereMemoryProfile string
+	// IPProbeV4URLs / IPProbeV6URLs 是公网 IP 探测源覆盖；空值使用内置多源。
+	IPProbeV4URLs []string
+	IPProbeV6URLs []string
 
 	fromFile   bool
 	noteMihomo bool
@@ -128,6 +131,15 @@ func buildConfig(base string, pick func(primary string, aliases ...string) strin
 		XrayAPI:    pick("AGENT_XRAY_API_ADDR", "XRAY_API_ADDR"),
 		noteMihomo: pick("AGENT_MIHOMO_BIN", "MIHOMO_BIN") != "",
 	}
+	probeV4, err := parseIPProbeSources("AGENT_IP_PROBE_V4_URLS", pick("AGENT_IP_PROBE_V4_URLS"), false)
+	if err != nil {
+		return Config{}, err
+	}
+	probeV6, err := parseIPProbeSources("AGENT_IP_PROBE_V6_URLS", pick("AGENT_IP_PROBE_V6_URLS"), true)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.IPProbeV4URLs, cfg.IPProbeV6URLs = probeV4, probeV6
 	limit, err := parseMemoryLimit(pick("AGENT_MEMORY_LIMIT"))
 	if err != nil {
 		return Config{}, err
