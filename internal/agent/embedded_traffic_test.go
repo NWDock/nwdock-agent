@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/component/ca"
+	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/geodata"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/listener/inbound"
@@ -1595,6 +1597,512 @@ rules:
 	if probeRes.URLTest == nil || probeRes.URLTest.Status != "ok" || probeRes.URLTest.HTTPStatus != 204 {
 		t.Fatalf("expected nw3.6.1 grade:full+cipher:chacha+udp-mode:target probe ok 204, got %+v", probeRes.URLTest)
 	}
+}
+
+// nw37TrackedConn observes physical Portal carriers, including authenticated
+// Ember standbys that are waiting for their first FlowRequest.
+type nw37TrackedConn struct {
+	net.Conn
+	owner *nw37TrackingDialer
+	once  sync.Once
+}
+
+func (c *nw37TrackedConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() {
+		c.owner.active.Add(-1)
+	})
+	return err
+}
+
+type nw37TrackingDialer struct {
+	inner   C.Dialer
+	dials   atomic.Int64
+	active  atomic.Int64
+	packets atomic.Int64
+	mu      sync.Mutex
+	blocked bool
+	gate    chan struct{}
+}
+
+func (d *nw37TrackingDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	d.mu.Lock()
+	blocked, gate := d.blocked, d.gate
+	d.mu.Unlock()
+	if blocked {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	conn, err := d.inner.DialContext(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	d.dials.Add(1)
+	d.active.Add(1)
+	return &nw37TrackedConn{Conn: conn, owner: d}, nil
+}
+
+func (d *nw37TrackingDialer) ListenPacket(ctx context.Context, network, address string, rAddrPort netip.AddrPort) (net.PacketConn, error) {
+	d.packets.Add(1)
+	return d.inner.ListenPacket(ctx, network, address, rAddrPort)
+}
+
+func nw37BlockRefill(d *nw37TrackingDialer) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.blocked {
+		return
+	}
+	d.blocked = true
+	d.gate = make(chan struct{})
+}
+
+func nw37AllowRefill(d *nw37TrackingDialer) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.blocked {
+		return
+	}
+	d.blocked = false
+	close(d.gate)
+	d.gate = nil
+}
+
+func nw37EchoServers(t *testing.T) (uint16, *net.UDPAddr) {
+	t.Helper()
+	tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tcpLn.Close() })
+	go func() {
+		for {
+			conn, err := tcpLn.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}()
+		}
+	}()
+	udpLn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = udpLn.Close() })
+	go func() {
+		buf := make([]byte, 64<<10)
+		for {
+			n, addr, err := udpLn.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = udpLn.WriteToUDP(buf[:n], addr)
+		}
+	}()
+	return uint16(tcpLn.Addr().(*net.TCPAddr).Port), udpLn.LocalAddr().(*net.UDPAddr)
+}
+
+func nw37WriteConfig(t *testing.T, dir, name, password string, tcpPort, quicPort int, withListener bool) string {
+	t.Helper()
+	body := "log-level: silent\nfind-process-mode: \"off\"\n"
+	if withListener {
+		if tcpPort > 0 {
+			body += fmt.Sprintf(`listeners:
+  - name: nw37-tls
+    type: nowhere
+    listen: 127.0.0.1
+    port: %d
+    password: %s
+    alpn: [nw3]
+    net: tcp
+    grade: core
+    cipher: aes
+    udp-mode: socket
+`, tcpPort, password)
+		} else {
+			body += fmt.Sprintf(`listeners:
+  - name: nw37-quic
+    type: nowhere
+    listen: 127.0.0.1
+    port: %d
+    password: %s
+    alpn: [nw3]
+    net: udp
+    grade: core
+    cipher: aes
+    udp-mode: socket
+`, quicPort, password)
+		}
+	}
+	body += "rules:\n  - MATCH,DIRECT\n"
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func nw37Client(t *testing.T, name string, port int, network string, tracker *nw37TrackingDialer) *outbound.Nowhere {
+	t.Helper()
+	option := outbound.NowhereOption{
+		Name: name, Server: "127.0.0.1", Port: port,
+		Password: trafficTestPassword, SkipCertVerify: true, UDP: true,
+		ALPN: []string{"nw3"}, Net: network, Grade: "core", Cipher: "aes", UDPMode: "socket",
+	}
+	if tracker != nil {
+		option.DialerForAPI = tracker
+	}
+	client, err := outbound.NewNowhere(option)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
+func nw37TCPFlow(ctx context.Context, client *outbound.Nowhere, port uint16, total int) error {
+	conn, err := client.DialContext(ctx, &C.Metadata{Host: "127.0.0.1", DstPort: port})
+	if err != nil {
+		return fmt.Errorf("dial: %w", err)
+	}
+	defer conn.Close()
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return fmt.Errorf("missing flow deadline")
+	}
+	_ = conn.SetDeadline(deadline)
+	payload := bytes.Repeat([]byte{0x5a}, total)
+	for len(payload) > 0 {
+		n, err := conn.Write(payload)
+		if err != nil {
+			return fmt.Errorf("write %d/%d: %w", total-len(payload), total, err)
+		}
+		payload = payload[n:]
+	}
+	got := make([]byte, total)
+	if _, err := io.ReadFull(conn, got); err != nil {
+		return fmt.Errorf("read: %w", err)
+	}
+	if !bytes.Equal(got, bytes.Repeat([]byte{0x5a}, total)) {
+		return fmt.Errorf("TCP echo payload mismatch")
+	}
+	return nil
+}
+
+func nw37UDPFlow(ctx context.Context, client *outbound.Nowhere, addr *net.UDPAddr, total int) error {
+	pc, err := client.ListenPacketContext(ctx, &C.Metadata{
+		NetWork: C.UDP, Host: "127.0.0.1",
+		DstIP: netip.MustParseAddr("127.0.0.1"), DstPort: uint16(addr.Port),
+	})
+	if err != nil {
+		return fmt.Errorf("open UDP: %w", err)
+	}
+	defer pc.Close()
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return fmt.Errorf("missing flow deadline")
+	}
+	_ = pc.SetDeadline(deadline)
+	payload := bytes.Repeat([]byte{0xa5}, total)
+	if n, err := pc.WriteTo(payload, addr); err != nil || n != len(payload) {
+		return fmt.Errorf("write UDP = %d, %v", n, err)
+	}
+	got := make([]byte, total)
+	n, _, err := pc.ReadFrom(got)
+	if err != nil {
+		return fmt.Errorf("read UDP: %w", err)
+	}
+	if n != total || !bytes.Equal(got, payload) {
+		return fmt.Errorf("UDP echo payload mismatch: got %d bytes want %d", n, total)
+	}
+	return nil
+}
+
+func nw37Wait(t *testing.T, what string, fn func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if fn() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func nw37WaitCounter(t *testing.T, name string, want int64) {
+	t.Helper()
+	nw37Wait(t, name, func() bool { return counterValue(name) == want })
+	if got := counterValue(name); got != want {
+		t.Fatalf("%s = %d, want %d; counters %v", name, got, want, traffic.counters())
+	}
+}
+
+func nw37Prompt(t *testing.T, what string, fn func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		fn()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("%s did not complete promptly", what)
+	}
+}
+
+// Nowhere 3.7.1（clash-meta-nw v3.7.1）：验证 TLS Vector 自动 Ember 按需
+// 备用连接跨 TCP/UDP 复用、1s Portal FlowRequest 期限下仍健康、Close/热重载/
+// Stop 及时回收；验证 QUIC 全新客户端并发首流共用会话及默认 profile 的 probe。
+func TestEmbeddedNowhereNw37EmberAndQUICReuse(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout string
+	}{
+		{name: "TLS-default", timeout: "20s"},
+		{name: "TLS-flow-setup-1s", timeout: "1s"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("NOW_FLOW_SETUP_TIMEOUT", tc.timeout)
+			t.Setenv("NOW_HANDSHAKE_TIMEOUT", "30s")
+			resetTraffic()
+			t.Cleanup(resetTraffic)
+			dir := t.TempDir()
+			tcpPort := freePort(t)
+			echoPort, udpAddr := nw37EchoServers(t)
+			cfgPath := nw37WriteConfig(t, dir, "config.yaml", trafficTestPassword, tcpPort, 0, true)
+			rt := newEmbeddedRuntime()
+			if err := rt.Start(context.Background(), cfgPath, dir); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(rt.Stop)
+			tracker := &nw37TrackingDialer{inner: dialer.NewDialer()}
+			client := nw37Client(t, tc.name, tcpPort, "tcp", tracker)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+
+			// 冷请求 flush 后才出现一条 Ember 备用连接；它不是启动时预热出来的。
+			if got := tracker.dials.Load(); got != 0 {
+				t.Fatalf("dials before demand = %d, want 0", got)
+			}
+			const flowBytes = 64 << 10
+			const udpBytes = 4 << 10
+			if err := nw37TCPFlow(ctx, client, echoPort, flowBytes); err != nil {
+				t.Fatal(err)
+			}
+			nw37Wait(t, "demand-driven Ember preparation", func() bool { return tracker.dials.Load() == 2 })
+			// 超过 FlowSetupTimeout 后仍能 claim 已认证 standby，证明 Portal 的
+			// HandshakeTimeout 与 Ember TTL 没有沿用旧的短 SetupResult 期限。
+			time.Sleep(1200 * time.Millisecond)
+			// 禁止新拨号时 TCP 仍成功，只能 claim 已有 standby；若回退冷连接
+			// 会阻塞在 DialContext，从而把复用断言变成确定性的。
+			nw37BlockRefill(tracker)
+			if err := nw37TCPFlow(ctx, client, echoPort, flowBytes); err != nil {
+				nw37AllowRefill(tracker)
+				t.Fatalf("Ember TCP reuse: %v", err)
+			}
+			if got := tracker.dials.Load(); got != 2 {
+				nw37AllowRefill(tracker)
+				t.Fatalf("TCP flow dialed instead of claiming Ember: %d dials", got)
+			}
+			nw37AllowRefill(tracker)
+			nw37Wait(t, "replacement Ember preparation", func() bool { return tracker.dials.Load() == 3 })
+			// Dial 返回先于 TLS/AuthFrame 完成；给回环上的备用连接留出发布窗口，
+			// 再禁止新拨号验证 UDP claim，避免把尚未握手完的冷连接误判为泄漏。
+			time.Sleep(100 * time.Millisecond)
+			nw37BlockRefill(tracker)
+			if err := nw37UDPFlow(ctx, client, udpAddr, udpBytes); err != nil {
+				nw37AllowRefill(tracker)
+				t.Fatalf("Ember UDP reuse: %v", err)
+			}
+			if got := tracker.dials.Load(); got != 3 {
+				nw37AllowRefill(tracker)
+				t.Fatalf("UDP flow dialed instead of claiming Ember: %d dials", got)
+			}
+			nw37AllowRefill(tracker)
+			if err := nw37TCPFlow(ctx, client, echoPort, flowBytes); err != nil {
+				t.Fatalf("second Ember TCP reuse: %v", err)
+			}
+			if err := nw37TCPFlow(ctx, client, echoPort, flowBytes); err != nil {
+				t.Fatalf("third Ember TCP reuse: %v", err)
+			}
+			if err := nw37UDPFlow(ctx, client, udpAddr, udpBytes); err != nil {
+				t.Fatalf("second Ember UDP reuse: %v", err)
+			}
+			const wantTraffic int64 = 4*flowBytes + 2*udpBytes
+			nw37WaitCounter(t, "inbound>>>nw37-tls>>>traffic>>>uplink", wantTraffic)
+			nw37WaitCounter(t, "inbound>>>nw37-tls>>>traffic>>>downlink", wantTraffic)
+
+			// 客户端关闭必须同时回收活跃流与尚未 claim 的 standby。
+			nw37Prompt(t, "Nowhere client Close", func() { _ = client.Close() })
+			nw37Wait(t, "all Portal carriers closed", func() bool { return tracker.active.Load() == 0 })
+
+			// 同端口换密码强制重建监听，验证热重载不遗留旧监听/连接。
+			reloadCtx, reloadCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer reloadCancel()
+			reloadPath := nw37WriteConfig(t, dir, "reload.yaml", "fedcba9876543210fedcba9876543210", tcpPort, 0, true)
+			emptyPath := nw37WriteConfig(t, dir, "empty.yaml", trafficTestPassword, tcpPort, 0, false)
+			nw37Prompt(t, "Nowhere hot reload", func() {
+				if err := rt.Apply(reloadCtx, reloadPath, dir, nil, "", nil, false, true); err != nil {
+					t.Errorf("hot reload: %v", err)
+				}
+			})
+			if len(rt.listeners) != 1 || rt.listeners["nw37-tls"] == nil {
+				t.Fatalf("unexpected listeners after reload: %v", rt.listeners)
+			}
+			// 先移除再恢复监听，证明端口确实释放并能重新绑定和服务。
+			nw37Prompt(t, "remove Nowhere listener", func() {
+				if err := rt.Apply(reloadCtx, emptyPath, dir, nil, "", nil, false, true); err != nil {
+					t.Errorf("remove listener: %v", err)
+				}
+			})
+			if len(rt.listeners) != 0 {
+				t.Fatalf("listeners remained after removal: %v", rt.listeners)
+			}
+			ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", tcpPort))
+			if err != nil {
+				t.Fatalf("old Portal port not released: %v", err)
+			}
+			_ = ln.Close()
+			if err := rt.Apply(reloadCtx, cfgPath, dir, nil, "", nil, false, true); err != nil {
+				t.Fatalf("restore listener: %v", err)
+			}
+			fresh := nw37Client(t, tc.name+"-fresh", tcpPort, "tcp", nil)
+			if err := nw37TCPFlow(ctx, fresh, echoPort, flowBytes); err != nil {
+				t.Fatalf("serve after reload: %v", err)
+			}
+			_ = fresh.Close()
+			nw37Prompt(t, "embeddedRuntime.Stop", rt.Stop)
+			if rt.Running() {
+				t.Fatal("runtime still running after Stop")
+			}
+		})
+	}
+
+	t.Run("QUIC-concurrent-first-flow-and-default-probes", func(t *testing.T) {
+		resetTraffic()
+		t.Cleanup(resetTraffic)
+		dir := t.TempDir()
+		tcpPort := freePort(t)
+		quicPort := freeLoopbackDualPort(t)
+		tlsPath := nw37WriteConfig(t, dir, "tls.yaml", trafficTestPassword, tcpPort, 0, true)
+		quicPath := nw37WriteConfig(t, dir, "quic.yaml", trafficTestPassword, 0, quicPort, true)
+		// 同一配置只保留一个 nowhere 监听；用热重载在 TLS 与 QUIC 间切换。
+		rt := newEmbeddedRuntime()
+		if err := rt.Start(context.Background(), tlsPath, dir); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(rt.Stop)
+		if err := rt.Apply(context.Background(), quicPath, dir, nil, "", nil, false, true); err != nil {
+			t.Fatal(err)
+		}
+		echoPort, udpAddr := nw37EchoServers(t)
+		quicTracker := &nw37TrackingDialer{inner: dialer.NewDialer()}
+		client := nw37Client(t, "nw37-quic-cold", quicPort, "udp", quicTracker)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		const workers = 8
+		start := make(chan struct{})
+		errs := make(chan error, workers)
+		var wg sync.WaitGroup
+		for i := range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				if i%2 == 0 {
+					errs <- nw37TCPFlow(ctx, client, echoPort, 32<<10)
+				} else {
+					errs <- nw37UDPFlow(ctx, client, udpAddr, 4<<10)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("concurrent QUIC first flow: %v", err)
+			}
+		}
+		if got := quicTracker.packets.Load(); got != 1 {
+			t.Fatalf("concurrent QUIC flows opened %d packet sessions, want one shared session", got)
+		}
+		var wantTraffic int64 = 4*(32<<10) + 4*(4<<10)
+		nw37WaitCounter(t, "inbound>>>nw37-quic>>>traffic>>>uplink", wantTraffic)
+		nw37WaitCounter(t, "inbound>>>nw37-quic>>>traffic>>>downlink", wantTraffic)
+
+		// 默认 profile 的 UDP 也必须能连接 socket 模式监听（target 模式会错配）。
+		defaultClient, err := outbound.NewNowhere(outbound.NowhereOption{
+			Name: "nw37-default-udp", Server: "127.0.0.1", Port: quicPort,
+			Password: trafficTestPassword, SkipCertVerify: true, UDP: true,
+			ALPN: []string{"nw3"}, Net: "udp",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := nw37UDPFlow(ctx, defaultClient, udpAddr, 4<<10); err != nil {
+			_ = defaultClient.Close()
+			t.Fatalf("default core/aes/socket UDP profile: %v", err)
+		}
+		_ = defaultClient.Close()
+		wantTraffic += 4 << 10
+		nw37WaitCounter(t, "inbound>>>nw37-quic>>>traffic>>>uplink", wantTraffic)
+		nw37WaitCounter(t, "inbound>>>nw37-quic>>>traffic>>>downlink", wantTraffic)
+
+		// 不写 grade/cipher/udp-mode/morph，验证 v3.7.1 默认 profile 为
+		// core/aes/socket，且 TLS 与 QUIC 的 executeProbe 均返回 204。
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		t.Cleanup(ts.Close)
+		pool := x509.NewCertPool()
+		pool.AddCert(ts.Certificate())
+		origGuard := probeURLGuardEnabled
+		probeURLGuardEnabled = false
+		origTLS := probeHTTPClientTLS
+		probeHTTPClientTLS = &tls.Config{RootCAs: pool}
+		t.Cleanup(func() {
+			probeHTTPClientTLS = origTLS
+			probeURLGuardEnabled = origGuard
+		})
+		if err := rt.Apply(context.Background(), tlsPath, dir, nil, "", nil, false, true); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name string
+			net  string
+			port int
+		}{{"tls", "tcp", tcpPort}, {"quic", "udp", quicPort}} {
+			t.Run("probe-"+tc.name, func(t *testing.T) {
+				if tc.name == "quic" {
+					if err := rt.Apply(context.Background(), quicPath, dir, nil, "", nil, false, true); err != nil {
+						t.Fatal(err)
+					}
+				}
+				res := executeProbe(ctx, probeRequest{
+					ID: "nw37-default-" + tc.name, Host: "127.0.0.1", Port: tc.port, AllowPrivate: true,
+					Proxy: map[string]any{
+						"name": "probe-nw37-" + tc.name, "type": "nowhere", "server": "127.0.0.1",
+						"port": tc.port, "password": trafficTestPassword,
+						"alpn": []string{"nw3"}, "net": tc.net, "skip-cert-verify": true,
+					},
+					LatencyURL: ts.URL + "/generate_204",
+				})
+				if res.URLTest == nil || res.URLTest.Status != "ok" || res.URLTest.HTTPStatus != 204 {
+					t.Fatalf("default v3.7.1 %s probe: %+v", tc.name, res.URLTest)
+				}
+			})
+		}
+	})
 }
 
 // 验证 embeddedRuntime.Stop() 会一并释放 mihomo 全局 proxies/rules 与 geodata singleflight 缓存，
